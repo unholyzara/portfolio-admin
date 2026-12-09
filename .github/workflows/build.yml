@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       tests_only:
-        description: Run the test suite only; do not build or publish an image
+        description: Run the test suite only; do not build or publish the site
         required: false
         default: false
         type: boolean
       deploy_to:
-        description: Deploy the published image to this environment; select none to skip
+        description: Deploy the published build to this environment; select none to skip
         required: false
         default: none
         type: choice
@@ -37,12 +37,12 @@ jobs:
           bash "${TEST_SCRIPT}"
 
   build:
-    name: Build and publish Docker image
+    name: Build and publish frontend site
     runs-on: ubuntu-latest
     needs: test
     if: ${{ !inputs.tests_only }}
     outputs:
-      image_tag: ${{ steps.meta.outputs.tag }}
+      build_tag: ${{ steps.meta.outputs.tag }}
 
     permissions:
       id-token: write
@@ -52,23 +52,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ secrets.NODE_VERSION }}
+          cache: npm
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ secrets.AWS_REGION }}
 
-      - name: Login to ECR
-        id: ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Set image metadata
+      - name: Set build metadata
         id: meta
         env:
           BRANCH: ${{ github.ref_name }}
@@ -81,27 +77,53 @@ jobs:
 
           echo "tag=${BRANCH_TAG}-${TIMESTAMP}" >> "$GITHUB_OUTPUT"
 
-      - name: Build and publish Docker image
-        env:
-          ECR_REPO_URL: ${{ secrets.ECR_REPO_URL }}
-          IMAGE_TAG: ${{ steps.meta.outputs.tag }}
+      - name: Build site
         run: |
-          docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            -t "${ECR_REPO_URL}:${IMAGE_TAG}" \
-            --push \
-            .
+          npm ci
+          npm run build
+
+      - name: Verify build output
+        env:
+          BUILD_OUTPUT_DIR: ${{ secrets.BUILD_OUTPUT_DIR }}
+        run: |
+          [ -n "${BUILD_OUTPUT_DIR}" ] || { echo "::error::Missing BUILD_OUTPUT_DIR" >&2; exit 1; }
+          [ -f "${BUILD_OUTPUT_DIR}/index.html" ] || {
+            echo "::error::${BUILD_OUTPUT_DIR}/index.html not found after build" >&2
+            exit 1
+          }
+
+      - name: Publish build artifact
+        env:
+          ARTIFACT_BUCKET: ${{ secrets.ARTIFACT_BUCKET }}
+          BUILD_OUTPUT_DIR: ${{ secrets.BUILD_OUTPUT_DIR }}
+          DEPLOY_SERVICE: ${{ secrets.DEPLOY_SERVICE }}
+          BUILD_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          [ -n "${ARTIFACT_BUCKET}" ] || { echo "::error::Missing ARTIFACT_BUCKET" >&2; exit 1; }
+          [ -n "${DEPLOY_SERVICE}" ] || { echo "::error::Missing DEPLOY_SERVICE" >&2; exit 1; }
+
+          aws s3 sync "${BUILD_OUTPUT_DIR}" \
+            "s3://${ARTIFACT_BUCKET}/${DEPLOY_SERVICE}/builds/${BUILD_TAG}/" \
+            --only-show-errors
+
+          # Marker written last: its presence means the upload is complete, and its
+          # LastModified lets the deploy workflow find the latest build
+          : > release.marker
+          aws s3 cp release.marker \
+            "s3://${ARTIFACT_BUCKET}/${DEPLOY_SERVICE}/releases/${BUILD_TAG}" \
+            --only-show-errors
 
       - name: Summary
         env:
-          ECR_REPO_URL: ${{ secrets.ECR_REPO_URL }}
-          IMAGE_TAG: ${{ steps.meta.outputs.tag }}
+          ARTIFACT_BUCKET: ${{ secrets.ARTIFACT_BUCKET }}
+          DEPLOY_SERVICE: ${{ secrets.DEPLOY_SERVICE }}
+          BUILD_TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          echo "Image published:"
-          echo "${ECR_REPO_URL}:${IMAGE_TAG}"
+          echo "Build published:"
+          echo "s3://${ARTIFACT_BUCKET}/${DEPLOY_SERVICE}/builds/${BUILD_TAG}/"
 
   deploy:
-    name: Deploy published image
+    name: Deploy published build
     runs-on: ubuntu-latest
     needs: build
     if: ${{ !inputs.tests_only && inputs.deploy_to != 'none' }}
@@ -114,13 +136,13 @@ jobs:
           DEPLOY_WORKFLOW: ${{ secrets.DEPLOY_WORKFLOW }}
           DEPLOY_SERVICE: ${{ secrets.DEPLOY_SERVICE }}
           TO_ENVIRONMENT: ${{ inputs.deploy_to }}
-          IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+          IMAGE_TAG: ${{ needs.build.outputs.build_tag }}
         run: |
           [ -n "${INFRA_REPO_TOKEN}" ] || { echo "Missing INFRA_REPO_TOKEN" >&2; exit 1; }
           [ -n "${INFRA_REPO_FULL_NAME}" ] || { echo "Missing INFRA_REPO_FULL_NAME" >&2; exit 1; }
           [ -n "${DEPLOY_WORKFLOW}" ] || { echo "Missing DEPLOY_WORKFLOW" >&2; exit 1; }
           [ -n "${DEPLOY_SERVICE}" ] || { echo "Missing DEPLOY_SERVICE" >&2; exit 1; }
-          [ -n "${IMAGE_TAG}" ] || { echo "Missing image tag from build" >&2; exit 1; }
+          [ -n "${IMAGE_TAG}" ] || { echo "Missing build tag from build" >&2; exit 1; }
 
           PAYLOAD=$(jq -n \
             --arg ref "main" \
